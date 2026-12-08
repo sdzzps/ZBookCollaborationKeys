@@ -2,7 +2,11 @@
 
 [English](README.en.md)
 
-这是一个为 HP ZBook 编写的 Windows 小工具，让笔记本自带的共享屏幕、接听和挂断键可以控制 Zoom Meetings 和电脑版微信。平时，您也可以用这三颗键截图、播放或暂停媒体。
+这是一个为 HP ZBook 编写的 Windows 小工具，让笔记本自带的共享屏幕、接听和挂断键可以控制会议软件。平时，您也可以用这三颗键截图、播放或暂停媒体。
+
+<img src="assets/collabKeys.png" width="240">
+
+惠普原生的驱动程序只适配Lync和Skype for Business等程序。这个工具目前实现了Zoom Meetings 和微信的控制。
 
 双击程序后，它会在后台运行，并在 Windows 通知区域显示一个由白、绿、红三颗键帽组成的图标。
 

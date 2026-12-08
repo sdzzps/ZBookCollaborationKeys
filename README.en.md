@@ -2,7 +2,11 @@
 
 [简体中文](README.md)
 
-A small Windows utility that lets the built-in screen share, answer, and hang up keys on an HP ZBook control Zoom Meetings and WeChat for Windows. Between calls, you can use the same keys to take screenshots and control media playback.
+A small Windows utility that lets you use the built-in screen share, answer, and hang up keys on HP ZBook's and other HP laptops. Between calls, you can use the same keys to take screenshots and control media playback.
+
+<img src="assets/collabKeys.png" width="240">
+
+The original driver was only compatible with Lync and Skype for Business. This tool currently supports Zoom Meetings and WeChat. 
 
 The utility runs in the background. Look for the icon with three white, green, and red keycaps in the Windows notification area.
 
