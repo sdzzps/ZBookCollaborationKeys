@@ -74,6 +74,11 @@ internal sealed class MeetingKeys
         sequences.Remove(device);
     }
 
+    public void CancelPendingShare()
+    {
+        foreach (Sequence sequence in sequences.Values) sequence.ShareIndex = 0;
+    }
+
     public MeetingKey Read(IntPtr input)
     {
         uint header = (uint)(8 + 2 * IntPtr.Size);

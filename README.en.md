@@ -14,14 +14,14 @@ The utility runs in the background. Look for the icon with three white, green, a
 
 | When | Share key | Answer key | Hang up key |
 | --- | --- | --- | --- |
-| Everyday use | Open the Windows snipping overlay | Play or resume. If media is already playing, bring its window to the front | Pause |
+| Everyday use | Open the Windows snipping overlay | Play or resume. If media is already playing, bring its window to the front | Pause. Press again to minimize that media's window |
 | Incoming Zoom meeting invitation or WeChat call | Take a screenshot | Join or answer | Decline |
 | In a Zoom meeting | Open the share picker or stop sharing your own screen | — | Leave the meeting |
 | In a WeChat call | Take a screenshot | — | Hang up |
 
 The keys keep their everyday functions while meeting apps are open and idle. When hosting a Zoom meeting, pressing the hang up key opens Zoom's own menu, where you can choose to leave or end the meeting.
 
-The white light blinks while the snipping overlay is open and stays on while you share your screen or a window in Zoom. The green light blinks quickly for an incoming call and stays on once the call connects.
+The white light blinks while the snipping overlay is open. Press the share key again to take a full-screen screenshot. The white light stays on while you share your screen or a window in Zoom. The green light blinks quickly for an incoming call and stays on once the call connects.
 
 For the media session selected by Windows, the green light blinks during background playback and the red light blinks when playback is paused or stopped. The media lights go out when you switch to the playback window.
 

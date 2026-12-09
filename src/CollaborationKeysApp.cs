@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -33,6 +34,7 @@ internal sealed class CollaborationKeysApp : IDisposable
     private enum MediaLamp { Off, Green, Red }
     private enum WhiteLamp { Off, Steady, Blink }
     private const int FlashInterval = 500;
+    private const int ClipboardUpdateMessage = 0x031D;
     private const string WindowTitle = "ZBook 会议键";
     private const string LogName = "ZBookCollaborationKeys.log";
     private DesktopEvents events;
@@ -63,6 +65,9 @@ internal sealed class CollaborationKeysApp : IDisposable
     private MediaManager manager;
     private MediaSession session;
     private int sessionChanged = 1;
+    private int currentSessionVersion;
+    private int pausedSessionVersion;
+    private string pausedByHangUp;
     private int playbackChanged = 1;
     private PlaybackStatus playback;
     private MediaLamp mediaLamp;
@@ -76,7 +81,13 @@ internal sealed class CollaborationKeysApp : IDisposable
     private long awaitingSnipUntil;
     private string snipForeground;
     private IntPtr beforeSnip;
+    private List<IntPtr> beforeSnipOverlays;
     private IntPtr overlay;
+    private IntPtr closingSnipOverlay;
+    private long fullScreenSnipDeadline;
+    private int snipGeneration;
+    private uint clipboardBeforeSnip;
+    private bool watchingSnipClipboard;
     private bool whiteLit;
     private long nextWhiteFlash;
     private MediaLamp lit;
@@ -88,6 +99,10 @@ internal sealed class CollaborationKeysApp : IDisposable
 
     [DllImport("user32.dll")]
     private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+    [DllImport("user32.dll")] private static extern bool AddClipboardFormatListener(IntPtr window);
+    [DllImport("user32.dll")] private static extern bool RemoveClipboardFormatListener(IntPtr window);
+    [DllImport("user32.dll")] private static extern uint GetClipboardSequenceNumber();
+    [DllImport("user32.dll")] private static extern bool IsClipboardFormatAvailable(uint format);
 
     [STAThread]
     public static int Main(string[] args)
@@ -180,6 +195,7 @@ internal sealed class CollaborationKeysApp : IDisposable
 
     private void CurrentSessionChanged(MediaManager sender, CurrentSessionChangedEventArgs args)
     {
+        Interlocked.Increment(ref currentSessionVersion);
         Interlocked.Exchange(ref sessionChanged, 1);
         RequestMediaRefresh();
     }
@@ -190,14 +206,18 @@ internal sealed class CollaborationKeysApp : IDisposable
             Exit();
         if (keys != null && !stopping)
         {
+            if (message.Msg == ClipboardUpdateMessage && TryCompleteFullScreenSnip())
+                RequestMediaRefresh();
             if (message.Msg == MeetingKeys.DeviceChangeMessage && message.WParam.ToInt64() == 2)
                 keys.Forget(message.LParam);
             if (message.Msg == MeetingKeys.InputMessage)
             {
                 MeetingKey key = keys.Read(message.LParam);
-                if (key != MeetingKey.None)
+                if (key != MeetingKey.None && !userSessionLocked && conferences != null)
                 {
-                    if (!userSessionLocked && conferences != null) conferences.QueueKey(key);
+                    if (key == MeetingKey.Share && fullScreenSnipDeadline != 0)
+                        Log("全屏截图进行中，已忽略共享键。");
+                    else conferences.QueueKey(key, snipGeneration);
                 }
             }
         }
@@ -209,17 +229,32 @@ internal sealed class CollaborationKeysApp : IDisposable
         Log("实体按键 " + key);
         if (key == MeetingKey.Share)
         {
-            if (overlay != IntPtr.Zero || awaitingSnipUntil != 0) return;
             windows.Refresh();
+            UpdateSnipping(clock.ElapsedMilliseconds);
             try
             {
-                beforeSnip = windows.Foreground;
-                DesktopWindows.OpenSnipping();
-                snipForeground = null;
-                awaitingSnipUntil = clock.ElapsedMilliseconds + 6000;
+                if (overlay != IntPtr.Zero)
+                {
+                    if (!DesktopWindows.TryDismissSnipping(overlay)) return;
+                    // Invalidate share presses already queued by the conference worker.
+                    snipGeneration++;
+                    keys.CancelPendingShare();
+                    closingSnipOverlay = overlay;
+                    fullScreenSnipDeadline = clock.ElapsedMilliseconds + 1500;
+                    Log("已请求关闭截图控件，等待全屏截图。");
+                }
+                else
+                {
+                    if (awaitingSnipUntil != 0) return;
+                    beforeSnip = windows.Foreground;
+                    beforeSnipOverlays = DesktopWindows.VisibleSnippingOverlays();
+                    DesktopWindows.OpenSnipping();
+                    snipForeground = null;
+                    awaitingSnipUntil = clock.ElapsedMilliseconds + 6000;
+                }
                 RequestMediaRefresh();
             }
-            catch (Exception error) { Log("打开截图控件失败。 " + error); }
+            catch (Exception error) { Log("截图键操作失败。 " + error); }
             return;
         }
         if (manager == null || sendingMediaCommand) return;
@@ -227,6 +262,9 @@ internal sealed class CollaborationKeysApp : IDisposable
         sendingMediaCommand = true;
         try
         {
+            int version = Volatile.Read(ref currentSessionVersion);
+            string previousPause = pausedByHangUp;
+            pausedByHangUp = null;
             var target = manager.GetCurrentSession();
             if (target == null)
             {
@@ -242,7 +280,11 @@ internal sealed class CollaborationKeysApp : IDisposable
             }
             if (!play && (info.PlaybackStatus == PlaybackStatus.Paused || info.PlaybackStatus == PlaybackStatus.Stopped))
             {
-                Log(target.SourceAppUserModelId + " 已处于请求的播放状态。");
+                if (info.PlaybackStatus == PlaybackStatus.Paused && version == pausedSessionVersion &&
+                    previousPause == target.SourceAppUserModelId)
+                    await MinimizePausedMedia(target, version);
+                else
+                    Log(target.SourceAppUserModelId + " 已处于请求的播放状态。");
                 return;
             }
             if (play ? !info.Controls.IsPlayEnabled : !info.Controls.IsPauseEnabled)
@@ -252,23 +294,50 @@ internal sealed class CollaborationKeysApp : IDisposable
             }
             string targetSource = target.SourceAppUserModelId;
             bool accepted = play ? await target.TryPlayAsync() : await target.TryPauseAsync();
+            if (!play && accepted && !userSessionLocked && info.PlaybackStatus == PlaybackStatus.Playing &&
+                version == Volatile.Read(ref currentSessionVersion))
+            {
+                pausedByHangUp = targetSource;
+                pausedSessionVersion = version;
+            }
             Log(targetSource + " " + (play ? "Play" : "Pause") + " 返回 " + accepted);
         }
         catch (Exception error) { Log("媒体命令失败。 " + error); }
         finally { sendingMediaCommand = false; }
     }
 
+    private async Task MinimizePausedMedia(MediaSession target, int version)
+    {
+        string app = target.SourceAppUserModelId;
+        string title = await ReadMediaKeyTitle(target);
+
+        if (stopping || userSessionLocked || overlay != IntPtr.Zero || awaitingSnipUntil != 0 ||
+            fullScreenSnipDeadline != 0) return;
+        var current = manager.GetCurrentSession();
+        if (current == null || current.SourceAppUserModelId != app ||
+            current.GetPlaybackInfo().PlaybackStatus != PlaybackStatus.Paused) return;
+
+        IntPtr window = DesktopWindows.FindMediaWindow(app, title, requireBrowserTitle: true);
+        if (version == Volatile.Read(ref currentSessionVersion) && DesktopWindows.TryMinimizeMediaWindow(window))
+        {
+            Log(app + " 已请求最小化播放窗口。");
+            RefreshAfterMinimize(window);
+        }
+    }
+
+    private async void RefreshAfterMinimize(IntPtr window)
+    {
+        // ShowWindowAsync posts the request to the target window's thread.
+        await Task.Delay(100);
+        if (!stopping && !userSessionLocked && windows.NeedsRefreshAfterMinimize(window))
+            RequestMediaRefresh();
+    }
+
     private async Task BringMediaForward(MediaSession target)
     {
         string app = target.SourceAppUserModelId;
-        string title = "";
-        try
-        {
-            var properties = await target.TryGetMediaPropertiesAsync();
-            if (properties != null) title = properties.Title;
-        }
-        catch (Exception error) { Log("读取媒体标题失败。 " + error.Message); }
-        if (stopping || overlay != IntPtr.Zero || awaitingSnipUntil != 0) return;
+        string title = await ReadMediaKeyTitle(target);
+        if (stopping || overlay != IntPtr.Zero || awaitingSnipUntil != 0 || fullScreenSnipDeadline != 0) return;
         if (userSessionLocked) return;
 
         IntPtr window = DesktopWindows.FindMediaWindow(app, title);
@@ -278,7 +347,7 @@ internal sealed class CollaborationKeysApp : IDisposable
             return;
         }
         windows.Refresh();
-        if (windows.Foreground == window)
+        if (windows.HasFocus(window))
         {
             Log(app + " 播放窗口已在前台。");
             return;
@@ -286,8 +355,23 @@ internal sealed class CollaborationKeysApp : IDisposable
         DesktopWindows.ActivateMediaWindow(window);
         await Task.Delay(200);
         if (stopping) return;
+        RequestMediaRefresh();
         windows.Refresh();
-        Log(app + (windows.Foreground == window ? " 播放窗口已切到前台。" : " 播放窗口未取得前台焦点。"));
+        Log(app + (windows.HasFocus(window) ? " 播放窗口已切到前台。" : " 播放窗口未取得前台焦点。"));
+    }
+
+    private async Task<string> ReadMediaKeyTitle(MediaSession target)
+    {
+        try
+        {
+            var properties = await target.TryGetMediaPropertiesAsync();
+            return properties == null ? "" : properties.Title;
+        }
+        catch (Exception error)
+        {
+            Log("读取媒体标题失败。 " + error.Message);
+            return "";
+        }
     }
 
     private void Tick(object sender, EventArgs args)
@@ -295,7 +379,12 @@ internal sealed class CollaborationKeysApp : IDisposable
         timer.Stop();
         if (stopping) return;
         long now = clock.ElapsedMilliseconds;
-        if (awaitingSnipUntil != 0 || overlay != IntPtr.Zero)
+        if (fullScreenSnipDeadline != 0 && now >= fullScreenSnipDeadline)
+        {
+            RefreshState();
+            return;
+        }
+        if (awaitingSnipUntil != 0 || overlay != IntPtr.Zero || closingSnipOverlay != IntPtr.Zero)
         {
             windows.Refresh();
             UpdateSnipping(now);
@@ -319,7 +408,7 @@ internal sealed class CollaborationKeysApp : IDisposable
         events.WatchTitle(session != null && windows.ForegroundIsBrowser && !userSessionLocked ?
             windows.Foreground : IntPtr.Zero);
         events.WatchForeground(!userSessionLocked &&
-            (session != null || awaitingSnipUntil != 0 || overlay != IntPtr.Zero));
+            (session != null || awaitingSnipUntil != 0 || overlay != IntPtr.Zero || closingSnipOverlay != IntPtr.Zero));
         ApplyLamps(now);
     }
 
@@ -358,6 +447,40 @@ internal sealed class CollaborationKeysApp : IDisposable
 
     private void UpdateSnipping(long now)
     {
+        if (closingSnipOverlay != IntPtr.Zero)
+        {
+            if (now >= fullScreenSnipDeadline)
+            {
+                ResetFullScreenSnip();
+                Log("等待截图控件关闭超时，已取消全屏截图。");
+            }
+            else if (windows.Foreground != closingSnipOverlay &&
+                !DesktopWindows.IsShown(closingSnipOverlay) && !windows.IsLegacySnipping &&
+                DesktopWindows.VisibleSnippingOverlays().Count == 0)
+            {
+                closingSnipOverlay = IntPtr.Zero;
+                try
+                {
+                    watchingSnipClipboard = AddClipboardFormatListener(inputWindow.Handle);
+                    if (!watchingSnipClipboard) Log("无法订阅剪贴板更新，将在截止时检查截图。");
+                    clipboardBeforeSnip = GetClipboardSequenceNumber();
+                    DesktopWindows.CaptureFullScreen();
+                    fullScreenSnipDeadline = clock.ElapsedMilliseconds + 2000;
+                    Log("已发送全屏截图快捷键。");
+                    TryCompleteFullScreenSnip();
+                }
+                catch (Exception error)
+                {
+                    ResetFullScreenSnip();
+                    Log("触发全屏截图失败。 " + error);
+                }
+            }
+        }
+        else if (fullScreenSnipDeadline != 0 && now >= fullScreenSnipDeadline && !TryCompleteFullScreenSnip())
+        {
+            ResetFullScreenSnip();
+            Log("等待全屏截图写入剪贴板超时。");
+        }
         if (awaitingSnipUntil == 0 && overlay == IntPtr.Zero) return;
         string foreground = windows.ProcessName + "/" + windows.WindowClass +
             " hwnd=0x" + windows.Foreground.ToInt64().ToString("X");
@@ -366,16 +489,28 @@ internal sealed class CollaborationKeysApp : IDisposable
             snipForeground = foreground;
             Log("截图期间前台窗口 " + foreground);
         }
-        if (awaitingSnipUntil != 0 && windows.Foreground != beforeSnip && windows.IsSnipping)
+        if (awaitingSnipUntil != 0)
         {
-            overlay = windows.Foreground;
-            awaitingSnipUntil = 0;
-            softwareWhiteBlink = false;
-            whiteLit = true;
-            nextWhiteFlash = now + FlashInterval;
-            Log("截图控件已显示。");
+            IntPtr visible = FindNewSnippingOverlay();
+            if (visible != IntPtr.Zero)
+            {
+                overlay = visible;
+                awaitingSnipUntil = 0;
+                beforeSnipOverlays = null;
+                softwareWhiteBlink = false;
+                whiteLit = true;
+                nextWhiteFlash = now + FlashInterval;
+                Log("截图控件已显示，hwnd=0x" + visible.ToInt64().ToString("X") +
+                    (windows.Foreground == visible ? "，已取得焦点。" : "，未取得焦点。"));
+            }
+            else if (now >= awaitingSnipUntil)
+            {
+                awaitingSnipUntil = 0;
+                beforeSnipOverlays = null;
+                Log("未观察到可唯一识别的截图控件。");
+            }
         }
-        else if (overlay != IntPtr.Zero && windows.Foreground != overlay)
+        else if (overlay != IntPtr.Zero && !DesktopWindows.IsShown(overlay))
         {
             whiteLit = false;
             overlay = IntPtr.Zero;
@@ -386,11 +521,45 @@ internal sealed class CollaborationKeysApp : IDisposable
             whiteLit = !whiteLit;
             nextWhiteFlash = now + FlashInterval;
         }
-        else if (awaitingSnipUntil != 0 && now >= awaitingSnipUntil)
+    }
+
+    private IntPtr FindNewSnippingOverlay()
+    {
+        IntPtr found = IntPtr.Zero;
+        int count = 0;
+        foreach (IntPtr window in DesktopWindows.VisibleSnippingOverlays())
         {
-            awaitingSnipUntil = 0;
-            Log("未观察到截图控件取得焦点。");
+            if (beforeSnipOverlays.Contains(window)) continue;
+            if (window == windows.Foreground) return window;
+            found = window;
+            count++;
         }
+        if (count != 0) return count == 1 ? found : IntPtr.Zero;
+        return windows.Foreground != beforeSnip && windows.IsLegacySnipping && DesktopWindows.IsShown(windows.Foreground)
+            ? windows.Foreground : IntPtr.Zero;
+    }
+
+    private bool TryCompleteFullScreenSnip()
+    {
+        const uint bitmap = 2, dib = 8, dibV5 = 17;
+        if (fullScreenSnipDeadline == 0 || closingSnipOverlay != IntPtr.Zero ||
+            GetClipboardSequenceNumber() == clipboardBeforeSnip ||
+            !(IsClipboardFormatAvailable(bitmap) || IsClipboardFormatAvailable(dib) || IsClipboardFormatAvailable(dibV5)))
+            return false;
+
+        ResetFullScreenSnip();
+        Log("剪贴板已更新为图像，全屏截图等待结束。");
+        return true;
+    }
+
+    private void ResetFullScreenSnip()
+    {
+        if (fullScreenSnipDeadline != 0) keys.CancelPendingShare();
+        fullScreenSnipDeadline = 0;
+        closingSnipOverlay = IntPtr.Zero;
+        if (!watchingSnipClipboard) return;
+        RemoveClipboardFormatListener(inputWindow.Handle);
+        watchingSnipClipboard = false;
     }
 
     private MediaLamp ReadMedia(long now)
@@ -535,6 +704,7 @@ internal sealed class CollaborationKeysApp : IDisposable
     public void Dispose()
     {
         stopping = true;
+        ResetFullScreenSnip();
         timer.Dispose();
         if (manager != null) manager.CurrentSessionChanged -= CurrentSessionChanged;
         if (manager != null) manager.SessionsChanged -= SessionsChanged;
@@ -569,11 +739,17 @@ internal sealed class CollaborationKeysApp : IDisposable
         Application.ExitThread();
     }
 
-    private void DesktopKey(MeetingKey key)
+    private void DesktopKey(MeetingKey key, int generation)
     {
         Post(delegate
         {
-            if (!userSessionLocked) HandleKey(key);
+            if (userSessionLocked) return;
+            if (key == MeetingKey.Share && (fullScreenSnipDeadline != 0 || generation != snipGeneration))
+            {
+                Log("已忽略排队中的共享键。");
+                return;
+            }
+            HandleKey(key);
         });
     }
 
@@ -592,12 +768,15 @@ internal sealed class CollaborationKeysApp : IDisposable
     {
         if (kind == DesktopEvents.Foreground || kind == DesktopEvents.NameChange)
         {
-            if (session != null || awaitingSnipUntil != 0 || overlay != IntPtr.Zero)
+            if (session != null || awaitingSnipUntil != 0 || overlay != IntPtr.Zero || closingSnipOverlay != IntPtr.Zero)
                 RequestMediaRefresh();
         }
         else
         {
-            if (window == overlay && (kind == DesktopEvents.Hide || kind == DesktopEvents.Destroy))
+            if ((window == overlay || window == closingSnipOverlay) &&
+                (kind == DesktopEvents.Hide || kind == DesktopEvents.Destroy))
+                RequestMediaRefresh();
+            else if (awaitingSnipUntil != 0 && kind == DesktopEvents.Show && DesktopWindows.IsSnippingWindowClass(window))
                 RequestMediaRefresh();
             conferences.Observe(kind, window);
         }
@@ -612,8 +791,11 @@ internal sealed class CollaborationKeysApp : IDisposable
             userSessionLocked = e.Reason == Microsoft.Win32.SessionSwitchReason.SessionLock;
             if (userSessionLocked)
             {
+                pausedByHangUp = null;
                 awaitingSnipUntil = 0;
+                beforeSnipOverlays = null;
                 overlay = IntPtr.Zero;
+                ResetFullScreenSnip();
                 whiteLit = false;
             }
             else conferences.Recheck();
@@ -694,6 +876,7 @@ internal sealed class CollaborationKeysApp : IDisposable
     {
         long next = long.MaxValue;
         if (awaitingSnipUntil != 0) next = Math.Min(awaitingSnipUntil, now + 100);
+        if (fullScreenSnipDeadline != 0) next = Math.Min(next, fullScreenSnipDeadline);
         if (overlay != IntPtr.Zero && softwareWhiteBlink && !sharing) next = Math.Min(next, nextWhiteFlash);
         if (flashing != MediaLamp.Off && !nativeMediaBlink) next = Math.Min(next, nextFlash);
         if (next == long.MaxValue) return;

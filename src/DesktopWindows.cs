@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
+using System.Drawing;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -18,6 +20,9 @@ internal sealed class DesktopWindows
     [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hwnd, uint relation);
     [DllImport("user32.dll")] private static extern bool ShowWindowAsync(IntPtr hwnd, int command);
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hwnd, out WindowRect bounds);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
     [DllImport("dwmapi.dll")]
     private static extern int DwmGetWindowAttribute(IntPtr hwnd, uint attribute, out uint value, uint size);
     [DllImport("kernel32.dll")] private static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
@@ -28,6 +33,12 @@ internal sealed class DesktopWindows
     private static extern bool QueryFullProcessImageName(IntPtr process, uint flags, StringBuilder name, ref uint length);
 
     [ThreadStatic] private static StringBuilder imagePath;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WindowRect
+    {
+        public int Left, Top, Right, Bottom;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Input
@@ -114,25 +125,58 @@ internal sealed class DesktopWindows
         finally { CloseHandle(process); }
     }
 
-    public bool IsSnipping
+    public bool IsLegacySnipping
     {
-        get
+        get { return Same(ProcessName, "ScreenClippingHost"); }
+    }
+
+    public static bool IsSnippingWindowClass(IntPtr window)
+    {
+        string name = DesktopEvents.ClassName(window);
+        return name == "XamlWindow" || name == "SnipOverlayRootWindow";
+    }
+
+    public static List<IntPtr> VisibleSnippingOverlays()
+    {
+        var hosts = new List<Rectangle>();
+        var candidates = new List<KeyValuePair<IntPtr, Rectangle>>();
+        EnumWindows(delegate(IntPtr window, IntPtr unused)
         {
-            return Same(ProcessName, "ScreenClippingHost") ||
-                (Same(ProcessName, "SnippingTool") && Same(WindowClass, "XamlWindow"));
-        }
+            string name = DesktopEvents.ClassName(window);
+            if ((name != "XamlWindow" && name != "SnipOverlayRootWindow") || !IsWindowVisible(window)) return true;
+            WindowRect rect;
+            if (!GetWindowRect(window, out rect)) return true;
+            var bounds = Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
+            if (!bounds.Contains(System.Windows.Forms.Screen.FromHandle(window).Bounds)) return true;
+            uint pid;
+            GetWindowThreadProcessId(window, out pid);
+            string process = ReadProcessName(pid);
+            if (name == "SnipOverlayRootWindow")
+            {
+                if (Same(process, "SnippingTool") || Same(process, "ScreenClippingHost")) hosts.Add(bounds);
+            }
+            else if (Same(process, "SnippingTool") && IsShown(window))
+                candidates.Add(new KeyValuePair<IntPtr, Rectangle>(window, bounds));
+            return true;
+        }, IntPtr.Zero);
+
+        // The root can be cloaked. Pair it with the visible XAML surface before treating it as an overlay.
+        var overlays = new List<IntPtr>();
+        foreach (var candidate in candidates)
+            if (hosts.Contains(candidate.Value)) overlays.Add(candidate.Key);
+        return overlays;
     }
 
     public bool IsMediaForeground(string source, string mediaTitle)
     {
-        if (string.IsNullOrEmpty(source) || foreground == IntPtr.Zero) return false;
+        if (string.IsNullOrEmpty(source) || foreground == IntPtr.Zero || IsIconic(foreground)) return false;
         string id = source.IndexOf('!') < 0 ? "" : packageId ?? (packageId = PackageId(foregroundPid));
         string browser;
         return MatchesSource(foreground, foregroundPid, ProcessName, id, source, out browser) &&
             (browser == null || string.IsNullOrWhiteSpace(mediaTitle) || TitleMatches(WindowTitle(foreground), mediaTitle, browser));
     }
 
-    public static IntPtr FindMediaWindow(string source, string mediaTitle)
+    public static IntPtr FindMediaWindow(string source, string mediaTitle, bool requireBrowserTitle = false)
     {
         if (string.IsNullOrEmpty(source)) return IntPtr.Zero;
         IntPtr onlyWindow = IntPtr.Zero, titleWindow = IntPtr.Zero;
@@ -140,9 +184,7 @@ internal sealed class DesktopWindows
         bool packaged = source.IndexOf('!') >= 0;
         EnumWindows(delegate(IntPtr hwnd, IntPtr unused)
         {
-            if (!IsWindowVisible(hwnd) || GetWindow(hwnd, 4) != IntPtr.Zero) return true; // GW_OWNER
-            uint cloaked;
-            if (DwmGetWindowAttribute(hwnd, 14, out cloaked, sizeof(uint)) == 0 && cloaked != 0) return true;
+            if (!IsShown(hwnd) || GetWindow(hwnd, 4) != IntPtr.Zero) return true; // GW_OWNER
             uint pid;
             GetWindowThreadProcessId(hwnd, out pid);
             string browser;
@@ -150,9 +192,11 @@ internal sealed class DesktopWindows
             if (!MatchesSource(hwnd, pid, ReadProcessName(pid), id, source, out browser)) return true;
             string title = WindowTitle(hwnd);
             if (string.IsNullOrWhiteSpace(title)) return true;
+            bool matchesTitle = browser != null && TitleMatches(title, mediaTitle, browser);
+            if (requireBrowserTitle && browser != null && !matchesTitle) return true;
             onlyWindow = hwnd;
             windows++;
-            if (browser != null && TitleMatches(title, mediaTitle, browser))
+            if (matchesTitle)
             {
                 titleWindow = hwnd;
                 titleMatches++;
@@ -161,6 +205,30 @@ internal sealed class DesktopWindows
         }, IntPtr.Zero);
         if (titleMatches == 1) return titleWindow;
         return windows == 1 ? onlyWindow : IntPtr.Zero;
+    }
+
+    public static bool IsShown(IntPtr hwnd)
+    {
+        if (!IsWindowVisible(hwnd)) return false;
+        uint cloaked;
+        return DwmGetWindowAttribute(hwnd, 14, out cloaked, sizeof(uint)) != 0 || cloaked == 0;
+    }
+
+    public static bool TryMinimizeMediaWindow(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero || !IsShown(hwnd) || IsIconic(hwnd)) return false;
+        const int minimize = 6, showMinNoActive = 7;
+        return ShowWindowAsync(hwnd, GetForegroundWindow() == hwnd ? minimize : showMinNoActive);
+    }
+
+    public bool HasFocus(IntPtr hwnd)
+    {
+        return hwnd != IntPtr.Zero && foreground == hwnd && !IsIconic(hwnd);
+    }
+
+    public bool NeedsRefreshAfterMinimize(IntPtr hwnd)
+    {
+        return IsIconic(hwnd) && (foreground == hwnd || foreground != GetForegroundWindow());
     }
 
     public static void ActivateMediaWindow(IntPtr hwnd)
@@ -244,16 +312,42 @@ internal sealed class DesktopWindows
 
     public static void OpenSnipping()
     {
-        var inputs = new[] { Key(0x5B, 1), Key(0xA0, 0), Key(0x53, 0), Key(0x53, 2), Key(0xA0, 2), Key(0x5B, 3) };
+        SendShortcut(
+            new[] { Key(0x5B, 1), Key(0xA0, 0), Key(0x53, 0), Key(0x53, 2), Key(0xA0, 2), Key(0x5B, 3) },
+            new[] { Key(0x53, 2), Key(0xA0, 2), Key(0x5B, 3) });
+    }
+
+    public static bool TryDismissSnipping(IntPtr window)
+    {
+        if (!IsShown(window)) return false;
+        if (GetForegroundWindow() != window)
+        {
+            // WM_CLOSE addresses the overlay directly even when another application has focus.
+            if (!VisibleSnippingOverlays().Contains(window)) return false;
+            if (!PostMessage(window, 0x0010, IntPtr.Zero, IntPtr.Zero))
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "未能关闭后台截图浮窗");
+            return true;
+        }
+        var escapeUp = Key(0x1B, 2);
+        SendShortcut(new[] { Key(0x1B, 0), escapeUp }, new[] { escapeUp });
+        return true;
+    }
+
+    public static void CaptureFullScreen()
+    {
+        SendShortcut(
+            new[] { Key(0x5B, 1), Key(0x2C, 1), Key(0x2C, 3), Key(0x5B, 3) },
+            new[] { Key(0x2C, 3), Key(0x5B, 3) });
+    }
+
+    private static void SendShortcut(Input[] inputs, Input[] releases)
+    {
         int size = Marshal.SizeOf(typeof(Input));
         uint sent = SendInput((uint)inputs.Length, inputs, size);
         if (sent == inputs.Length) return;
         int error = Marshal.GetLastWin32Error();
         if (sent != 0)
-        {
-            var releases = new[] { Key(0x53, 2), Key(0xA0, 2), Key(0x5B, 3) };
             SendInput((uint)releases.Length, releases, size);
-        }
         throw new Win32Exception(error, "未能发送 Windows 截图快捷键");
     }
 

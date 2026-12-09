@@ -27,11 +27,17 @@ internal sealed class ConferenceMonitor : IDisposable
         public long Started, Next;
     }
 
-    private readonly Action<MeetingKey> desktop;
+    private struct KeyPress
+    {
+        public MeetingKey Key;
+        public int SnipGeneration;
+    }
+
+    private readonly Action<MeetingKey, int> desktop;
     private readonly Action<CallLamp, bool> lamps;
     private readonly Action<string> log;
     private readonly AutoResetEvent wake = new AutoResetEvent(false);
-    private readonly ConcurrentQueue<MeetingKey> keys = new ConcurrentQueue<MeetingKey>();
+    private readonly ConcurrentQueue<KeyPress> keys = new ConcurrentQueue<KeyPress>();
     private readonly ConcurrentDictionary<IntPtr, byte> windows = new ConcurrentDictionary<IntPtr, byte>();
     private readonly ConcurrentDictionary<uint, string> processes = new ConcurrentDictionary<uint, string>();
     private readonly Dictionary<IntPtr, WeChatCandidate> weChat = new Dictionary<IntPtr, WeChatCandidate>();
@@ -50,7 +56,7 @@ internal sealed class ConferenceMonitor : IDisposable
     private int weChatChanged;
     private IntPtr handledLeave;
 
-    public ConferenceMonitor(Action<MeetingKey> desktop, Action<CallLamp, bool> lamps, Action<string> log)
+    public ConferenceMonitor(Action<MeetingKey, int> desktop, Action<CallLamp, bool> lamps, Action<string> log)
     {
         this.desktop = desktop;
         this.lamps = lamps;
@@ -87,10 +93,10 @@ internal sealed class ConferenceMonitor : IDisposable
         wake.Set();
     }
 
-    public void QueueKey(MeetingKey key)
+    public void QueueKey(MeetingKey key, int snipGeneration)
     {
         if (stopping) return;
-        keys.Enqueue(key);
+        keys.Enqueue(new KeyPress { Key = key, SnipGeneration = snipGeneration });
         wake.Set();
     }
 
@@ -143,8 +149,9 @@ internal sealed class ConferenceMonitor : IDisposable
                 {
                     long now = Math.Max(1, clock.ElapsedMilliseconds);
                     if (Interlocked.Exchange(ref rescan, 0) != 0) DiscoverRunningClients();
-                    MeetingKey key;
-                    keys.TryDequeue(out key);
+                    KeyPress press;
+                    keys.TryDequeue(out press);
+                    MeetingKey key = press.Key;
                     var zoom = ZoomCalls.Read(Pids(ZoomNames));
                     TrackZoom(zoom, now);
                     if (Interlocked.Exchange(ref weChatChanged, 0) != 0 ||
@@ -170,7 +177,7 @@ internal sealed class ConferenceMonitor : IDisposable
                         lamps(lamp, zoomSharing);
                     }
                     if (key != MeetingKey.None)
-                        Dispatch(key, zoom, activeZoom, activeWeChat, ringing, connected, calls, now);
+                        Dispatch(press, zoom, activeZoom, activeWeChat, ringing, connected, calls, now);
 
                     if (!keys.IsEmpty) continue;
                     now = clock.ElapsedMilliseconds;
@@ -285,12 +292,13 @@ internal sealed class ConferenceMonitor : IDisposable
         }
     }
 
-    private void Dispatch(MeetingKey key, ZoomCalls.State zoom, bool activeZoom, bool activeWeChat,
+    private void Dispatch(KeyPress press, ZoomCalls.State zoom, bool activeZoom, bool activeWeChat,
         WeChatCandidate[] ringing, WeChatCandidate[] connected, int calls, long now)
     {
+        MeetingKey key = press.Key;
         if (key == MeetingKey.Share)
         {
-            if (!activeZoom) desktop(key);
+            if (!activeZoom) desktop(key, press.SnipGeneration);
             else if (calls == 1 && zoom.InMeeting && !zoom.AmbiguousMeeting && zoom.LeaveDialog == null &&
                 zoomSharing == (zoom.SharingToolbar != null))
                 log("Zoom 共享键 " + ZoomCalls.RequestShare(zoom, () => stopping));
@@ -338,7 +346,7 @@ internal sealed class ConferenceMonitor : IDisposable
                 log("已请求挂断微信通话。");
             }
         }
-        else desktop(key);
+        else desktop(key, press.SnipGeneration);
     }
 
     public void Dispose()
