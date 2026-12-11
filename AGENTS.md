@@ -4,7 +4,7 @@
 - 目标机为 HP ZBook Studio x360 G5。为新版 Teams、Zoom 和电脑版微信适配内置的共享屏幕、接听和挂断键。优先验证能否从外部可靠读取客户端状态，再接入指示灯和按键动作。
 - 实体共享键只控制本机发起和停止共享。观看他人共享属于独立的会议状态。
 - 保留 HP 原厂会议键软件、HP CASL Framework、HP Hotkey Support、Conexant 驱动及原厂安装目录中的日历键补丁。
-- `D:\DEV\ZBookMuteLeds` 独立维护。可参考其 `src\ZBookMuteLeds.cs` 的 Raw Input 线程、内置 `ACPI\HPQ8002` 设备过滤和工作线程分工。该项目的麦克风及扬声器静音灯走 Conexant GPIO4/5，本项目三盏会议键灯已通过 HP CASL 验证。
+- 另一个项目 `ZBookMuteLeds` 独立维护。可参考其 `src\ZBookMuteLeds.cs` 的 Raw Input 线程、内置 `ACPI\HPQ8002` 设备过滤和工作线程分工。该项目的麦克风及扬声器静音灯走 Conexant GPIO4/5，本项目三盏会议键灯已通过 HP CASL 验证。
 
 ## 实机已验证
 
